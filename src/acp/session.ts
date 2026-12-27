@@ -48,12 +48,23 @@ export type AcpSessionSnapshot = {
 export type ActiveAcpTurnController = {
   sessionId: string;
   suspendedCalls: Map<string, IncomingPiToolCall>;
+  /** `agy`'s own tool calls that have not ended, including background commands and timers. */
+  openToolCalls: Set<string>;
+  /** The last step was a complete message, but `agy` has not ended the prompt. */
+  messageFinished: boolean;
+  stepHasText?: boolean;
+  /** Tell the attached stream that the turn is alive. */
+  reportActivity: () => void;
+  /** Stop waiting for the prompt's answer, for an `agy` that no longer replies. */
+  abandonPrompt: () => void;
   cancel: (reason?: string) => void;
   attachSink: (sink: ActiveAcpTurnSink) => void;
   detachSink: () => void;
 };
 
 export type ActiveAcpTurnSink = {
+  /** Anything arrived for this turn, so it has not stalled. */
+  onActivity: () => void;
   onThinking: (delta: string) => void;
   onText: (delta: string) => void;
   onToolBatch: (calls: IncomingPiToolCall[]) => void;
@@ -224,6 +235,7 @@ export class AcpSessionManager {
   private syncedUserTurns = 0;
   private activeTurnAbortSignal?: AbortSignal;
   private activeTurn?: ActiveAcpTurnController;
+  private permissionCount = 0;
   private unsubscribeUpdates?: () => void;
   private readonly externalUpdateListeners = new Set<AcpSessionUpdateHandler>();
   private getMcpServersFn?: () => readonly RegisteredMcpServer[];
@@ -567,10 +579,19 @@ export class AcpSessionManager {
       if (isInternalPiMcpToolCall(params.toolCall, this.mcpBridge.name)) {
         return pickAllowPermission(params);
       }
-      return this.ui.requestPermission(params, {
-        autoApprove: this.autoApprove,
-        signal: this.activeTurnAbortSignal,
-      });
+      // The user may take any time to answer. The turn waits for them, it has not stalled.
+      const turn = this.activeTurn;
+      const waitId = `permission-${++this.permissionCount}`;
+      turn?.openToolCalls.add(waitId);
+      try {
+        return await this.ui.requestPermission(params, {
+          autoApprove: this.autoApprove,
+          signal: this.activeTurnAbortSignal,
+        });
+      } finally {
+        turn?.openToolCalls.delete(waitId);
+        turn?.reportActivity();
+      }
     });
 
     this.unsubscribeUpdates = client.onSessionUpdate((notification) => {

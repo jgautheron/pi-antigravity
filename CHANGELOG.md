@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- **Stalled ACP prompt watchdog:** Cancel a stuck `agy acp` prompt and return a retryable provider error when no ACP update arrives for `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` (default `300000` ms; `0` disables), instead of leaving the turn hanging indefinitely. The watchdog pauses while Pi executes bridged tool calls.
+- **Stalled ACP prompt watchdog:** Cancel a stuck `agy acp` prompt and return a retryable provider error when no ACP update arrives for `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` (default `300000` ms; `0` disables), instead of leaving the turn hanging indefinitely. The watchdog pauses while Pi executes bridged tool calls, and while an `agy` tool call or permission question is open. After a finished message, `agy` may be waiting for a subagent, so the limit is six times longer.
 
 ## [0.17.0] - 2026-12-11
 

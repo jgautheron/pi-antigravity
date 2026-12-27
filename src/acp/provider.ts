@@ -41,6 +41,59 @@ const MAX_HANDOFF_MSG_CHARS = 1_500;
 const TOOL_BATCH_COALESCE_MS = 35;
 const DEFAULT_ACP_IDLE_TIMEOUT_MS = 300_000;
 const MIN_ACP_IDLE_TIMEOUT_MS = 10;
+/** Longest delay `setTimeout` accepts. A longer one fires at once. */
+const MAX_ACP_IDLE_TIMEOUT_MS = 2_147_483_647;
+/** Quiet periods allowed after a finished message, e.g. while an `agy` subagent is thinking. */
+const MAX_QUIET_PERIODS_AFTER_MESSAGE = 6;
+
+/**
+ * Record what `agy` is still busy with: its own tool calls that have not ended, and whether its last
+ * step was a complete message (`usage_update` closes a step).
+ */
+function trackTurnProgress(
+  turn: ActiveAcpTurnController,
+  update: AcpSessionUpdate,
+  bridgeServerName: string,
+): void {
+  switch (update.sessionUpdate) {
+    case "agent_message_chunk":
+      turn.stepHasText = true;
+      turn.messageFinished = false;
+      break;
+    case "usage_update":
+      if (turn.stepHasText) turn.messageFinished = true;
+      turn.stepHasText = false;
+      break;
+    case "agent_thought_chunk":
+      turn.stepHasText = false;
+      turn.messageFinished = false;
+      break;
+    case "tool_call":
+    case "tool_call_update": {
+      const call = update as { toolCallId?: string; status?: string };
+      if (typeof call.toolCallId !== "string") break;
+      // Subagent calls are prefixed "<subagent>:"; they do not wake the main agent.
+      if (!call.toolCallId.includes(":")) {
+        turn.messageFinished = false;
+        turn.stepHasText = false;
+      }
+      if (call.status && call.status !== "pending" && call.status !== "in_progress") {
+        turn.openToolCalls.delete(call.toolCallId);
+      } else if (
+        update.sessionUpdate === "tool_call" &&
+        !isInternalPiMcpToolCall(
+          update as Parameters<typeof isInternalPiMcpToolCall>[0],
+          bridgeServerName,
+        )
+      ) {
+        turn.openToolCalls.add(call.toolCallId);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
 
 function getAcpIdleTimeoutMs(): number {
   const raw = antigravityEnv("ACP_IDLE_TIMEOUT_MS");
@@ -48,7 +101,7 @@ function getAcpIdleTimeoutMs(): number {
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ACP_IDLE_TIMEOUT_MS;
   if (parsed === 0) return 0;
-  return Math.max(MIN_ACP_IDLE_TIMEOUT_MS, Math.floor(parsed));
+  return Math.min(MAX_ACP_IDLE_TIMEOUT_MS, Math.max(MIN_ACP_IDLE_TIMEOUT_MS, Math.floor(parsed)));
 }
 
 function extractPiTools(context: Context): Tool[] {
@@ -240,6 +293,7 @@ export function streamAntigravityAcp(
     let streamFinished = false;
 
     const idleTimeoutMs = getAcpIdleTimeoutMs();
+    let quietPeriodsAfterMessage = 0;
     let watchdogTarget: ActiveAcpTurnController | undefined;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -260,13 +314,24 @@ export function streamAntigravityAcp(
         watchdogTimer = undefined;
         if (streamFinished || !watchdogTarget) return;
         const target = watchdogTarget;
+        // `agy` keeps the prompt open while its own background commands, timers or subagents run, and
+        // cancelling it kills them. Silence is only a stall when `agy` has nothing left to wait for.
+        if (
+          target.openToolCalls.size > 0 ||
+          (target.messageFinished && ++quietPeriodsAfterMessage < MAX_QUIET_PERIODS_AFTER_MESSAGE)
+        ) {
+          scheduleIdleWatchdog();
+          return;
+        }
         watchdogTarget = undefined;
-        const reason = `Antigravity ACP stalled: no activity for ${idleTimeoutMs}ms`;
+        const silentMs = idleTimeoutMs * Math.max(1, quietPeriodsAfterMessage);
+        const reason = `Antigravity ACP stalled: no activity for ${silentMs}ms`;
         try {
           target.cancel(reason);
         } catch {
           // The stream still fails below even if cancellation cleanup throws.
         }
+        target.abandonPrompt();
         finishWithError(new Error(reason), false);
       }, idleTimeoutMs);
       watchdogTimer.unref?.();
@@ -276,6 +341,7 @@ export function streamAntigravityAcp(
       scheduleIdleWatchdog();
     };
     const touchIdleWatchdog = () => {
+      quietPeriodsAfterMessage = 0;
       if (watchdogTarget) scheduleIdleWatchdog();
     };
 
@@ -458,6 +524,7 @@ export function streamAntigravityAcp(
           });
 
           const sink: ActiveAcpTurnSink = {
+            onActivity: touchIdleWatchdog,
             onThinking: appendThinking,
             onText: appendText,
             onToolBatch: (calls) => finishWithToolCalls(existingTurn, calls),
@@ -555,6 +622,7 @@ export function streamAntigravityAcp(
       let completedError: { error: Error; aborted: boolean } | undefined;
       let cancelled = false;
       let cleanedUp = false;
+      const promptAbort = new AbortController();
 
       const flushToolBatch = () => {
         if (batchTimer) {
@@ -584,9 +652,13 @@ export function streamAntigravityAcp(
       const controller: ActiveAcpTurnController = {
         sessionId,
         suspendedCalls,
+        openToolCalls: new Set(),
+        messageFinished: false,
         cancel: (reason?: string) => {
           cancelled = true;
-          pauseIdleWatchdog();
+          // The attached stream keeps its watchdog, in case `agy` does not answer the cancel either.
+          controller.openToolCalls.clear();
+          controller.messageFinished = false;
           const err = new Error(reason || "Antigravity ACP request aborted");
           for (const [id, pending] of suspendedCalls) {
             suspendedCalls.delete(id);
@@ -596,7 +668,7 @@ export function streamAntigravityAcp(
             pending.reject(err);
           }
           queuedCalls = [];
-          client.cancel(sessionId);
+          if (!cleanedUp) client.cancel(sessionId);
           cleanupTurn();
         },
         attachSink: (sink: ActiveAcpTurnSink) => {
@@ -616,12 +688,16 @@ export function streamAntigravityAcp(
         detachSink: () => {
           currentSink = undefined;
         },
+        // After a Pi tool result another stream listens, with its own watchdog.
+        reportActivity: () => currentSink?.onActivity(),
+        abandonPrompt: () => promptAbort.abort(),
       };
 
       const unsubUpdates = manager.onSessionUpdate((notification) => {
         if (notification.sessionId !== sessionId) return;
-        touchIdleWatchdog();
+        controller.reportActivity();
         const update: AcpSessionUpdate = notification.update;
+        trackTurnProgress(controller, update, manager.mcpBridge.name);
         switch (update.sessionUpdate) {
           case "agent_thought_chunk": {
             const text =
@@ -696,6 +772,7 @@ export function streamAntigravityAcp(
       });
 
       controller.attachSink({
+        onActivity: touchIdleWatchdog,
         onThinking: appendThinking,
         onText: appendText,
         onToolBatch: (calls) => finishWithToolCalls(controller, calls),
@@ -718,7 +795,7 @@ export function streamAntigravityAcp(
 
       // Launch the ACP prompt in the background; it stays alive across Pi tool turns.
       void client
-        .prompt({ sessionId, prompt: promptBlocks })
+        .prompt({ sessionId, prompt: promptBlocks }, promptAbort.signal)
         .then((result) => {
           cleanupTurn();
           if (currentSink) {

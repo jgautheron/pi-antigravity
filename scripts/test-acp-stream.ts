@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { Api, Context, Model, Tool } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Context, Model, Tool } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   AcpSessionManager,
@@ -9,6 +9,7 @@ import {
   streamAntigravityAcp,
 } from "../src/acp/index.js";
 import { ANTIGRAVITY_API } from "../src/types/types.js";
+import { AcpClient } from "../src/acp/process.js";
 
 // Inline mock ACP JSON-RPC stdio server executed via `node -e`.
 const MOCK_ACP_SERVER = `
@@ -22,7 +23,7 @@ process.stdin.on("data", (chunk) => {
   const lines = buf.split("\\n");
   buf = lines.pop() || "";
   for (const line of lines) {
-    if (!line.trim()) continue;
+    if (!line.trim() || globalThis.__deaf) continue;
     const msg = JSON.parse(line);
     if (msg.method === "initialize") {
       send({
@@ -81,6 +82,66 @@ process.stdin.on("data", (chunk) => {
         activeCancel = () => {
           send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
         };
+        continue;
+      }
+
+      const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
+      const say = (text) => {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        update({ sessionUpdate: "usage_update", used: 10, size: 1000 });
+      };
+      const end = () => {
+        activeCancel = null;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      };
+      const cancelWith = () => {
+        activeCancel = () => {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+        };
+      };
+
+      // A background command stays "in_progress" after the message that announces it.
+      if (promptText.includes("BACKGROUND_COMMAND")) {
+        cancelWith();
+        update({ sessionUpdate: "tool_call", toolCallId: "bg-1", name: "run_command", status: "in_progress" });
+        say("Started, waiting.");
+        setTimeout(() => {
+          update({ sessionUpdate: "tool_call_update", toolCallId: "bg-1", status: "completed" });
+          say(" Command done.");
+          end();
+        }, 900);
+        continue;
+      }
+      // A subagent launch is "completed" at once; only the finished message shows that agy is waiting.
+      if (promptText.includes("BACKGROUND_SUBAGENT")) {
+        cancelWith();
+        update({ sessionUpdate: "tool_call", toolCallId: "sa-1", name: "invoke_subagent", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "sa-1", status: "completed" });
+        say("Launched, waiting.");
+        setTimeout(() => {
+          say(" Subagent done.");
+          end();
+        }, 300);
+        continue;
+      }
+      // A finished message, a finished tool call, and then nothing: a stall, not a wait.
+      if (promptText.includes("STALL_AFTER_TOOL")) {
+        cancelWith();
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking." } });
+        update({ sessionUpdate: "tool_call", toolCallId: "t-1", name: "run_command", status: "in_progress" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "t-1", status: "completed" });
+        update({ sessionUpdate: "usage_update", used: 10, size: 1000 });
+        continue;
+      }
+      // agy waits for something that never comes back.
+      if (promptText.includes("STALL_AFTER_MESSAGE")) {
+        cancelWith();
+        say("Launched, waiting.");
+        continue;
+      }
+      // The whole process stops answering, so it ignores the cancel request as well.
+      if (promptText.includes("STALL_DEAF")) {
+        globalThis.__deaf = true;
         continue;
       }
 
@@ -322,6 +383,63 @@ try {
     };
     const res7 = await streamAntigravityAcp(mockModel, ctx7, undefined, manager).result();
     assert.equal(res7.stopReason, "stop");
+
+    // Helpers for the cases below.
+    let clock = 100;
+    const userTurn = (prev: Context, text: string): Context => ({
+      messages: [...prev.messages, { role: "user", content: text, timestamp: clock++ }],
+    });
+    const answered = (ctx: Context, res: AssistantMessage): Context => ({
+      messages: [...ctx.messages, res],
+    });
+    const run = async (ctx: Context) => {
+      const res = await streamAntigravityAcp(mockModel, ctx, undefined, manager).result();
+      const text = res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+      return { res, text };
+    };
+
+    // 6. agy's own background work is not a stall, however long it stays quiet.
+    const ctx8 = userTurn(answered(ctx7, res7), "BACKGROUND_COMMAND");
+    const bg = await run(ctx8);
+    assert.equal(bg.res.stopReason, "stop");
+    assert.equal(bg.text, "Started, waiting. Command done.");
+
+    const ctx9 = userTurn(answered(ctx8, bg.res), "BACKGROUND_SUBAGENT");
+    const sub = await run(ctx9);
+    assert.equal(sub.res.stopReason, "stop");
+    assert.equal(sub.text, "Launched, waiting. Subagent done.");
+
+    // Neither is a permission question that the user has not answered yet.
+    manager.setAutoApprove(false);
+    manager.ui.setContext({
+      ...mockCtx,
+      ui: {
+        ...mockCtx.ui,
+        select: async (_title: string, options: string[]) => {
+          await new Promise((r) => setTimeout(r, 300));
+          return options[0];
+        },
+      },
+    });
+    const ctxAsk = userTurn(answered(ctx9, sub.res), "NEED_PERMISSION");
+    const asked = await run(ctxAsk);
+    assert.equal(asked.text, "perm=allow_once");
+    manager.setAutoApprove(true);
+
+    // A timeout above the timer limit of Node.js must not fire at once.
+    process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "9999999999";
+    const ctxLong = userTurn(answered(ctxAsk, asked.res), "BACKGROUND_SUBAGENT");
+    const long = await run(ctxLong);
+    assert.equal(long.text, "Launched, waiting. Subagent done.");
+    process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "80";
+
+    // Silence without anything to wait for is a stall after one period, else after six.
+    const ctxTool = userTurn(answered(ctxLong, long.res), "STALL_AFTER_TOOL");
+    const afterTool = await run(ctxTool);
+    assert.match(afterTool.res.errorMessage ?? "", /no activity for 80ms/);
+    const ctxMessage = userTurn(answered(ctxTool, afterTool.res), "STALL_AFTER_MESSAGE");
+    const afterMessage = await run(ctxMessage);
+    assert.match(afterMessage.res.errorMessage ?? "", /no activity for 480ms/);
   } finally {
     delete process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS;
   }
@@ -376,6 +494,13 @@ process.stdin.on("data", (chunk) => {
         });
         const callRes = await callPiMcp("tools/call", { name: "read", arguments: { path: "package.json" } }, 2);
         const toolText = callRes.result?.content?.[0]?.text || "";
+        for (let i = 0; toolText === "BUSY" && i < 15; i++) {
+          await new Promise((r) => setTimeout(r, 30));
+          send({
+            jsonrpc: "2.0", method: "session/update",
+            params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "." } } },
+          });
+        }
         send({
           jsonrpc: "2.0", method: "session/update",
           params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Got file contents from Pi." } } },
@@ -438,6 +563,38 @@ assert.deepEqual(
   "google_search and generate_image are omitted from ACP bridge to avoid nested ACP sessions",
 );
 
+// A stalled process that ignores the cancel request must not keep the prompt request open.
+{
+  let settled = false;
+  const deafManager = new AcpSessionManager({
+    clientFactory: (options) => {
+      const client = new AcpClient({
+        ...options,
+        binary: process.execPath,
+        args: ["-e", MOCK_ACP_SERVER],
+      });
+      const prompt = client.prompt.bind(client);
+      client.prompt = (params, signal) => prompt(params, signal).finally(() => (settled = true));
+      return client;
+    },
+  });
+  process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "200";
+  try {
+    const res = await streamAntigravityAcp(
+      mockModel,
+      { messages: [{ role: "user", content: "STALL_DEAF", timestamp: 1 }] },
+      undefined,
+      deafManager,
+    ).result();
+    assert.match(res.errorMessage ?? "", /Antigravity ACP stalled/);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(settled, true);
+  } finally {
+    delete process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS;
+    await deafManager.shutdown();
+  }
+}
+
 const bridgeManager = new AcpSessionManager({
   clientOptions: { binary: process.execPath, args: ["-e", MCP_TOOL_SERVER] },
 });
@@ -478,6 +635,47 @@ try {
   assert.ok(finalText && finalText.type === "text");
   assert.equal(finalText.text, 'hasRead=true;content={"version":"0.16.0"}');
   assert.equal(bridgeManager.getSnapshot().piToolsBridged, 1);
+
+  // Activity after a Pi tool result keeps the resumed turn alive for longer than the idle timeout.
+  const turn3Ctx: Context = {
+    tools: piTools,
+    messages: [...turn2Ctx.messages, turn2Res, { role: "user", content: "Again", timestamp: 3 }],
+  };
+  const turn3Res = await streamAntigravityAcp(
+    mockModel,
+    turn3Ctx,
+    undefined,
+    bridgeManager,
+  ).result();
+  const busyCall = turn3Res.content.find((b) => b.type === "toolCall");
+  assert.ok(busyCall && busyCall.type === "toolCall");
+  process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS = "200";
+  try {
+    const busyRes = await streamAntigravityAcp(
+      mockModel,
+      {
+        tools: piTools,
+        messages: [
+          ...turn3Ctx.messages,
+          turn3Res,
+          {
+            role: "toolResult",
+            toolCallId: busyCall.id,
+            toolName: "read",
+            content: [{ type: "text", text: "BUSY" }],
+            isError: false,
+            timestamp: 4,
+          },
+        ],
+      },
+      undefined,
+      bridgeManager,
+    ).result();
+    assert.equal(busyRes.errorMessage, undefined);
+    assert.equal(busyRes.stopReason, "stop");
+  } finally {
+    delete process.env.ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS;
+  }
 } finally {
   await bridgeManager.shutdown();
 }
